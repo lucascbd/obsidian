@@ -81,6 +81,14 @@ HTML = """<!DOCTYPE html>
   .bubble.md strong{font-weight:600;color:var(--text)}
   .bubble.md code{background:var(--surface2);padding:1px 5px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:12px}
   .bubble.md a{color:var(--accent)}
+  .bubble.md .md-table{overflow-x:auto;margin:8px 0;border:1px solid var(--border);border-radius:8px}
+  .bubble.md table{border-collapse:collapse;font-size:12px;width:100%}
+  .bubble.md th,.bubble.md td{border-bottom:1px solid var(--border);padding:6px 9px;vertical-align:top}
+  .bubble.md th{background:var(--surface2);font-weight:600;color:var(--text);white-space:nowrap}
+  .bubble.md tr:last-child td{border-bottom:none}
+  .bubble.md tbody tr:nth-child(even) td{background:rgba(255,255,255,.025)}
+  .bubble.md hr{border:none;border-top:1px solid var(--border);margin:12px 0}
+  .bubble.md blockquote{border-left:3px solid var(--border);padding:2px 0 2px 10px;margin:6px 0;color:var(--label)}
   .bubble.md>*:first-child{margin-top:0}
   .bubble.md>*:last-child{margin-bottom:0}
   .sources{display:flex;gap:4px;flex-wrap:wrap}
@@ -347,20 +355,44 @@ HTML = """<!DOCTYPE html>
     s=s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,'<a href="$2" target="_blank" rel="noopener">$1</a>');
     return s;
   }
+  // Tabela GFM: "| a | b |" + linha separadora "|---|:---:|".
+  var MD_SEP=/^\\s*\\|?\\s*:?-{3,}:?\\s*(\\|\\s*:?-{3,}:?\\s*)*\\|?\\s*$/;
+  function mdCells(line){
+    var t=line.trim();if(t.charAt(0)==='|')t=t.slice(1);if(t.charAt(t.length-1)==='|')t=t.slice(0,-1);
+    return t.split('|').map(function(c){return c.trim();});
+  }
+  function mdTable(head,sep,rows){
+    var al=mdCells(sep).map(function(c){var l=c.charAt(0)===':',r=c.charAt(c.length-1)===':';return l&&r?'center':(r?'right':'left');});
+    function cell(tag,c,i){return '<'+tag+' style="text-align:'+(al[i]||'left')+'">'+inlineMd(c)+'</'+tag+'>';}
+    var h='<div class="md-table"><table><thead><tr>'+mdCells(head).map(function(c,i){return cell('th',c,i);}).join('')+'</tr></thead><tbody>';
+    rows.forEach(function(r){var cs=mdCells(r);while(cs.length<al.length)cs.push('');h+='<tr>'+cs.map(function(c,i){return cell('td',c,i);}).join('')+'</tr>';});
+    return h+'</tbody></table></div>';
+  }
   function renderMarkdown(text){
-    var lines=(text||'').split('\\n'), html=[], buf=[], listType=null, para=[];
+    var lines=(text||'').split('\\n'), html=[], buf=[], listType=null, para=[], quote=[];
     function flushList(){ if(listType){html.push('<'+listType+'>'+buf.join('')+'</'+listType+'>');buf=[];listType=null;} }
     function flushPara(){ if(para.length){html.push('<p>'+para.join('<br>')+'</p>');para=[];} }
+    function flushQuote(){ if(quote.length){html.push('<blockquote>'+quote.join('<br>')+'</blockquote>');quote=[];} }
+    function flushAll(){ flushList();flushPara();flushQuote(); }
     for(var i=0;i<lines.length;i++){
       var line=lines[i];
-      var h=line.match(/^(#{1,6})\s+(.*)$/), ul=line.match(/^\s*[-*]\s+(.*)$/), ol=line.match(/^\s*\d+\.\s+(.*)$/);
-      if(h){ flushList();flushPara(); var lvl=Math.min(h[1].length+2,6); html.push('<h'+lvl+'>'+inlineMd(h[2])+'</h'+lvl+'>'); }
-      else if(ul){ flushPara(); if(listType&&listType!=='ul')flushList(); listType='ul'; buf.push('<li>'+inlineMd(ul[1])+'</li>'); }
-      else if(ol){ flushPara(); if(listType&&listType!=='ol')flushList(); listType='ol'; buf.push('<li>'+inlineMd(ol[1])+'</li>'); }
-      else if(line.trim()===''){ flushList();flushPara(); }
-      else { flushList(); para.push(inlineMd(line)); }
+      // tabela: linha com "|" seguida da linha separadora
+      if(line.indexOf('|')>=0 && i+1<lines.length && MD_SEP.test(lines[i+1])){
+        flushAll(); var rows=[], j=i+2;
+        while(j<lines.length && lines[j].trim()!=='' && lines[j].indexOf('|')>=0){rows.push(lines[j]);j++;}
+        html.push(mdTable(line,lines[i+1],rows)); i=j-1; continue;
+      }
+      var h=line.match(/^(#{1,6})\\s+(.*)$/), ul=line.match(/^\\s*[-*]\\s+(.*)$/), ol=line.match(/^\\s*\\d+\\.\\s+(.*)$/);
+      var hr=/^\\s*([-*_])(\\s*\\1){2,}\\s*$/.test(line), bq=line.match(/^\\s*>\\s?(.*)$/);
+      if(hr){ flushAll(); html.push('<hr>'); }
+      else if(h){ flushAll(); var lvl=Math.min(h[1].length+2,6); html.push('<h'+lvl+'>'+inlineMd(h[2])+'</h'+lvl+'>'); }
+      else if(bq){ flushList();flushPara(); quote.push(inlineMd(bq[1])); }
+      else if(ul){ flushPara();flushQuote(); if(listType&&listType!=='ul')flushList(); listType='ul'; buf.push('<li>'+inlineMd(ul[1])+'</li>'); }
+      else if(ol){ flushPara();flushQuote(); if(listType&&listType!=='ol')flushList(); listType='ol'; buf.push('<li>'+inlineMd(ol[1])+'</li>'); }
+      else if(line.trim()===''){ flushAll(); }
+      else { flushList();flushQuote(); para.push(inlineMd(line)); }
     }
-    flushList();flushPara();
+    flushAll();
     return html.join('');
   }
   function appendMsg(role,content,sources){
