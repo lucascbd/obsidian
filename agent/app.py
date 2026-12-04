@@ -153,6 +153,7 @@ HTML = """<!DOCTYPE html>
   .mail .sp{flex:1}
   .mail-st{font-size:12px;color:var(--label)} .mail-st.err{color:var(--amber)}
   .lnk{background:none;border:none;color:var(--accent);font:inherit;font-size:11px;cursor:pointer;text-decoration:underline;padding:0}
+  .maint-info{font-size:11px;color:var(--label);line-height:1.6;background:var(--surface2);border:1px solid var(--border);border-radius:8px;padding:8px 10px;margin-top:4px}
   .hist-bar{font-size:11px;color:var(--muted);padding:2px 2px 8px;border-bottom:1px solid var(--border);margin-bottom:8px}
   .prio-dot{width:8px;height:8px;border-radius:50%;flex-shrink:0;margin-top:5px}
   .c-draft{width:100%;box-sizing:border-box;resize:vertical;font-family:inherit;font-size:12px;line-height:1.5;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:7px;padding:7px 8px}
@@ -297,6 +298,7 @@ HTML = """<!DOCTYPE html>
               <input type="time" id="new-time" value="03:00">
               <button class="btn-sub" onclick="addTime()">+ Adicionar</button>
             </div>
+            <div class="maint-info" id="maint-info"></div>
           </div>
           <button class="btn-sub" onclick="maintenanceNow(false)">🧹 Rodar agora — notas novas</button>
           <button class="btn-sub" onclick="if(confirm('Rodar a manutenção no vault inteiro? Todas as notas são conferidas contra o instructions.md (o Claude só entra em empates de categoria).'))maintenanceNow(true)">🧹 Rodar agora — vault inteiro</button>
@@ -432,12 +434,31 @@ HTML = """<!DOCTYPE html>
     if(!_times.length){w.innerHTML='<span class="hint">Nenhum horário agendado.</span>';}
     _times.forEach(function(t,idx){var p=document.createElement('span');p.className='time-pill';p.innerHTML=t+' <button onclick="rmTime('+idx+')">×</button>';w.appendChild(p);});
   }
-  function addTime(){var t=document.getElementById('new-time').value;if(t&&_times.indexOf(t)<0){_times.push(t);_times.sort();renderTimes();}}
-  function rmTime(i){_times.splice(i,1);renderTimes();}
+  // Horários são gravados na hora (não dependem do botão Salvar).
+  async function saveTimes(){
+    try{await fetch('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({reindex_times:_times})});}catch(e){}
+    loadMaintInfo();
+  }
+  function addTime(){var t=document.getElementById('new-time').value;if(t&&_times.indexOf(t)<0){_times.push(t);_times.sort();renderTimes();saveTimes();}}
+  function rmTime(i){_times.splice(i,1);renderTimes();saveTimes();}
+  async function loadMaintInfo(){
+    var el=document.getElementById('maint-info');if(!el)return;
+    try{
+      var r=await fetch('/api/maintenance/info');var d=await r.json();var L=d.last||{};
+      var h='🕒 Hora do servidor: <b>'+escapeHtml(d.server_time)+'</b>'+(d.tz?' ('+escapeHtml(d.tz)+')':'')+
+            ' · Próxima execução: <b>'+(d.next?escapeHtml(d.next):'nenhuma agendada')+'</b>';
+      if(d.running){h+='<br>⏳ Uma manutenção está rodando agora.';}
+      if(L.at){
+        h+='<br>'+(L.ok?'✅':'❌')+' Última: <b>'+escapeHtml(fmtD(L.at,true))+'</b> ('+escapeHtml(L.trigger||'')+(L.full?', vault inteiro':'')+')';
+        if(L.summary){h+=' — '+escapeHtml(L.summary);}
+      }else{h+='<br>Nenhuma execução registrada ainda.';}
+      el.innerHTML=h;
+    }catch(e){el.textContent='';}
+  }
   async function openSettings(){
     try{var r=await fetch('/api/settings');var d=await r.json();document.getElementById('set-model').value=d.model||'sonnet';document.getElementById('set-poll').value=d.poll_seconds||300;document.getElementById('set-skip').value=(d.skip_patterns||[]).join('\\n');document.getElementById('set-neverdraft').value=(d.never_draft||[]).join('\\n');_times=(d.reindex_times||[]).slice();}
     catch(e){_times=[];}
-    renderTimes();var _t='geral';try{_t=localStorage.getItem('settingsTab')||'geral';}catch(e){}setTab(_t);document.getElementById('settings-modal').classList.add('open');
+    renderTimes();loadMaintInfo();var _t='geral';try{_t=localStorage.getItem('settingsTab')||'geral';}catch(e){}setTab(_t);document.getElementById('settings-modal').classList.add('open');
   }
   function setTab(name){
     document.querySelectorAll('#settings-modal .tab').forEach(function(t){t.classList.toggle('on',t.dataset.tab===name);});
@@ -1104,6 +1125,7 @@ def api_ingest_email():
         to=data.get("to", ""), cc=data.get("cc", ""), me=data.get("me", ""),
         from_email=data.get("from_email", ""), to_emails=data.get("to_emails", ""),
         cc_emails=data.get("cc_emails", ""), me_email=data.get("me_email", ""),
+        direction=data.get("direction", "in"),
     )
     return jsonify(res), 202
 
@@ -1151,6 +1173,12 @@ def api_maintenance():
     data  = request.get_json(silent=True) or {}
     vault = data.get("vault") or None
     return jsonify(start_maintenance(vault=vault, full=bool(data.get("full"))))
+
+
+@app.route("/api/maintenance/info", methods=["GET"])
+def api_maintenance_info():
+    from agent import maintenance_info
+    return jsonify(maintenance_info())
 
 
 @app.route("/api/maintenance/status", methods=["GET"])
@@ -1312,7 +1340,7 @@ def _indices_scheduler():
                 last_fired = now
                 log.info(f"[indices-scheduler] manutenção do Obsidian disparada às {now}")
                 try:
-                    obsidian_maintenance()
+                    obsidian_maintenance(trigger="agendada")
                 except Exception as e:
                     log.error(f"[indices-scheduler] erro: {e}")
         except Exception as e:
@@ -1321,9 +1349,12 @@ def _indices_scheduler():
 
 
 def _start_scheduler():
+    import time as _t
     t = threading.Thread(target=_indices_scheduler, daemon=True, name="indices-scheduler")
     t.start()
-    log.info("[indices-scheduler] iniciado")
+    times = app_settings.get_settings().get("reindex_times", []) or []
+    log.info(f"[indices-scheduler] iniciado — horários: {', '.join(times) or 'nenhum'} "
+             f"(hora do servidor agora: {_t.strftime('%H:%M %Z')})")
 
 
 # ── Worker de ingestão assíncrona (destila a fila de emails/mensagens) ───────────

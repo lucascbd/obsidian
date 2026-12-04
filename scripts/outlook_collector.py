@@ -57,8 +57,11 @@ MAX_PER_RUN     = int(os.environ.get("MAX_PER_RUN", "100"))  # enfileirar é bar
 RATELIMIT_PAUSE = int(os.environ.get("RATELIMIT_PAUSE", "1800"))
 _ENV_POLL       = os.environ.get("POLL_SECONDS")       # sobrepõe a config do agente
 _ENV_BACKFILL   = os.environ.get("BACKFILL_DAYS")      # sobrepõe a config do agente
+# Itens Enviados: por padrão usa a mesma janela do BACKFILL_DAYS; defina para separar.
+_ENV_SENT_BACKFILL = os.environ.get("SENT_BACKFILL_DAYS")
 
 OL_INBOX       = 6
+OL_SENT        = 5
 OL_CALENDAR    = 9
 OL_MAIL        = 43
 OL_APPOINTMENT = 26
@@ -175,7 +178,9 @@ def _config() -> dict:
         poll = int(_ENV_POLL)
     if _ENV_BACKFILL:
         backfill = int(_ENV_BACKFILL)
+    sent_backfill = int(_ENV_SENT_BACKFILL) if _ENV_SENT_BACKFILL else backfill
     return {"poll": max(30, poll), "backfill": max(0, backfill), "skip": skip,
+            "sent_backfill": max(0, sent_backfill),
             "cal_future": CAL_FUTURE_DAYS, "cal_past": CAL_PAST_DAYS}
 
 
@@ -291,24 +296,34 @@ def _serve_draft_requests() -> None:
 
 
 def _cycle(cfg: dict) -> str:
-    window = datetime.datetime.now() - datetime.timedelta(days=cfg["backfill"])
+    """Caixa de Entrada + Itens Enviados (suas respostas também viram conhecimento)."""
+    r_in = _cycle_folder(cfg, OL_INBOX, "in", cfg["backfill"])
+    r_out = _cycle_folder(cfg, OL_SENT, "out", cfg.get("sent_backfill", cfg["backfill"]))
+    if "ok" in (r_in, r_out):
+        return "ok"
+    return r_in
+
+
+def _cycle_folder(cfg: dict, folder_id: int, direction: str, backfill_days: int) -> str:
+    label = "Caixa de Entrada" if direction == "in" else "Itens Enviados"
+    time_prop = "ReceivedTime" if direction == "in" else "SentOn"
+    window = datetime.datetime.now() - datetime.timedelta(days=backfill_days)
     done, ok = _processed_ids(window.strftime("%Y-%m-%d"))
     if not ok:
         # Sem a lista de processados, reenviar tudo = loop sobre os mesmos emails.
-        print("  ⏸ pulo este ciclo até conseguir ler os processados do agente.")
+        print(f"  ⏸ [{label}] pulo este ciclo até conseguir ler os processados do agente.")
         return "idle"
-    print(f"  {len(done)} email(s) já processado(s) no agente (dedup).")
     patterns = cfg.get("skip", [])
     skipped = 0
 
     try:
-        items = _inbox().Items
+        items = _folder(folder_id).Items
     except pywintypes.com_error as e:
-        print("  ❌ Outlook indisponível:", e)
+        print(f"  ❌ [{label}] Outlook indisponível:", e)
         return "idle"
 
     try:
-        items.Sort("[ReceivedTime]", True)  # novos primeiro
+        items.Sort(f"[{time_prop}]", True)  # novos primeiro
     except Exception:
         pass
 
@@ -317,7 +332,7 @@ def _cycle(cfg: dict) -> str:
         if getattr(item, "Class", None) != OL_MAIL:
             continue
         try:
-            rt = item.ReceivedTime
+            rt = getattr(item, time_prop)
             received = datetime.datetime(rt.year, rt.month, rt.day, rt.hour, rt.minute, rt.second)
         except Exception:
             continue
@@ -335,12 +350,12 @@ def _cycle(cfg: dict) -> str:
 
     novos.reverse()  # mais antigo primeiro
     if not novos:
-        print(f"  nenhum email novo." + (f" ({skipped} ignorado(s) pelo filtro)" if skipped else ""))
+        print(f"  [{label}] nenhum email novo." + (f" ({skipped} ignorado(s) pelo filtro)" if skipped else ""))
         return "idle"
     if skipped:
-        print(f"  ({skipped} ignorado(s) pelo filtro)")
+        print(f"  [{label}] ({skipped} ignorado(s) pelo filtro)")
 
-    print(f"  {len(novos)} email(s) na fila (processando até {MAX_PER_RUN}).")
+    print(f"  [{label}] {len(novos)} email(s) na fila (processando até {MAX_PER_RUN}).")
     for item, mid, received in novos[:MAX_PER_RUN]:
         subject = getattr(item, "Subject", "") or "(sem assunto)"
         sender = getattr(item, "SenderName", "") or getattr(item, "SenderEmailAddress", "") or "?"
@@ -356,13 +371,15 @@ def _cycle(cfg: dict) -> str:
                    "to": (getattr(item, "To", "") or "")[:500],
                    "cc": (getattr(item, "CC", "") or "")[:500],
                    "me": _me(),
-                   # Endereços SMTP: prioridade exata e lista "nunca gerar rascunho".
+                   # Endereços SMTP: papel do usuário (Para/Cc) e lista de comunicados.
                    "from_email": _sender_email(item),
                    "to_emails": ";".join(to_emails),
                    "cc_emails": ";".join(cc_emails),
                    "me_email": _me_email(),
+                   "direction": direction,      # in = recebido · out = enviado por você
                    "web_link": web_link}
-        print(f"  → {received:%Y-%m-%d %H:%M} [{sender}] {subject[:55]}")
+        who = sender if direction == "in" else "para " + ((getattr(item, "To", "") or "?")[:40])
+        print(f"  → {received:%Y-%m-%d %H:%M} [{who}] {subject[:55]}")
         try:
             r = _send(payload)
         except Exception as e:
@@ -371,7 +388,7 @@ def _cycle(cfg: dict) -> str:
         print("    ✅ enfileirado" if r == "ok" else "    ⚠ não enfileirado (tenta de novo depois)")
 
     if len(novos) > MAX_PER_RUN:
-        print(f"  … ainda {len(novos) - MAX_PER_RUN} p/ enfileirar; continua no próximo ciclo.")
+        print(f"  [{label}] … ainda {len(novos) - MAX_PER_RUN} p/ enfileirar; continua no próximo ciclo.")
     return "ok"
 
 
@@ -463,8 +480,9 @@ def main():
         print(f"⚠ Não consegui falar com o agente ({AGENT_URL}): {e}")
 
     cfg = _config()
-    if cfg["backfill"] > 0:
-        print(f"Varredura inicial: últimos {cfg['backfill']} dias (resumível via banco do agente).")
+    if cfg["backfill"] > 0 or cfg.get("sent_backfill"):
+        print(f"Varredura: Caixa de Entrada últimos {cfg['backfill']} dias · Itens Enviados últimos "
+              f"{cfg.get('sent_backfill', cfg['backfill'])} dias (resumível via banco do agente).")
     if cfg["cal_future"] > 0:
         print(f"Calendário: reuniões de {cfg['cal_past']} dia(s) atrás até {cfg['cal_future']} dias à frente.")
     print("Ctrl+C para parar — retoma no mesmo ponto (o banco do agente é a fonte da verdade).\n")

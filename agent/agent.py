@@ -366,21 +366,41 @@ def _maintain_vault_inner(v: str, full: bool, st: dict, t0: float) -> str:
     return "\n".join(lines)
 
 
-def obsidian_maintenance(vault: Optional[str] = None, full: bool = False, st: dict = None) -> dict:
+def obsidian_maintenance(vault: Optional[str] = None, full: bool = False, st: dict = None,
+                         trigger: str = "manual") -> dict:
     """Manutenção do Obsidian (incremental por padrão; full=True processa todas as notas).
-    Uma por vez: se já houver uma rodando, não inicia outra."""
+    Uma por vez: se já houver uma rodando, não inicia outra. trigger = manual | agendada."""
+    import time
     if not _maint_lock.acquire(blocking=False):
+        log.info(f"[maintenance] {trigger}: já existe uma manutenção em andamento — pulei")
         return {"answer": "⏳ Já existe uma manutenção em andamento.", "sources": []}
+    started = time.strftime("%Y-%m-%d %H:%M", time.localtime())
+    ok, answer = True, ""
     try:
         parts = []
         for v in ([vault] if vault else get_vaults()):
             try:
                 parts.append(_maintain_vault(v, full=full, st=st))
             except Exception as e:
+                ok = False
                 log.error(f"[maintenance] erro em {v}: {e}")
                 parts.append(f"❌ **Manutenção com erro** — vault `{v}`: {e}")
-        return {"answer": "\n\n".join(parts), "sources": []}
+        answer = "\n\n".join(parts)
+        log.info(f"[maintenance] {trigger} concluída ({'vault inteiro' if full else 'notas novas'})")
+        return {"answer": answer, "sources": []}
+    except Exception as e:
+        ok, answer = False, f"❌ {e}"
+        raise
     finally:
+        try:
+            # Resumo da última execução, mostrado na aba Manutenção.
+            lines = [l.strip("- ").strip().replace("**", "").replace("`", "") for l in answer.splitlines()
+                     if l.strip() and not l.startswith("✅")]
+            state.kv_set("*", "last_maintenance_run", json.dumps({
+                "at": started, "trigger": trigger, "full": full, "ok": ok,
+                "summary": " · ".join(lines)[:400]}, ensure_ascii=False))
+        except Exception:
+            pass
         _maint_lock.release()
 
 
@@ -395,7 +415,7 @@ def start_maintenance(vault: Optional[str] = None, full: bool = False) -> dict:
 
     def _run():
         try:
-            job["answer"] = obsidian_maintenance(vault, full=full, st=job)["answer"]
+            job["answer"] = obsidian_maintenance(vault, full=full, st=job, trigger="manual")["answer"]
             job["result"] = "concluída"
         except Exception as e:
             job["answer"], job["result"] = f"❌ Erro na manutenção: {e}", "com erro"
@@ -408,6 +428,34 @@ def start_maintenance(vault: Optional[str] = None, full: bool = False) -> dict:
     return {"running": True,
             "answer": "🧹 Manutenção iniciada" + (" (todas as notas)" if full else
                                                   " — só notas novas desde a última")}
+
+
+def maintenance_info() -> dict:
+    """Para a aba Manutenção: hora do servidor, horários, próxima e última execução."""
+    import time
+    import datetime
+    from core.settings import get_settings
+    times = sorted(get_settings().get("reindex_times", []) or [])
+    now = datetime.datetime.now()
+    nxt = ""
+    for add_day in (0, 1):
+        day = now.date() + datetime.timedelta(days=add_day)
+        for t in times:
+            h, m = map(int, t.split(":"))
+            cand = datetime.datetime.combine(day, datetime.time(h, m))
+            if cand > now:
+                nxt = cand.strftime("%d/%m %H:%M")
+                break
+        if nxt:
+            break
+    last = {}
+    try:
+        last = json.loads(state.kv_get("*", "last_maintenance_run") or "{}")
+    except Exception:
+        pass
+    return {"server_time": now.strftime("%d/%m %H:%M"), "tz": time.strftime("%Z"),
+            "times": times, "next": nxt, "last": last,
+            "running": bool(_maint_job.get("running")) or _maint_lock.locked()}
 
 
 def maintenance_status() -> dict:
@@ -980,7 +1028,8 @@ class EmailIngestFailed(RuntimeError):
 
 def ingest_email(subject: str, sender: str, date: str, body: str,
                  msg_id: str = "", web_link: str = "", vault: Optional[str] = None,
-                 db: str = None, to: str = "", cc: str = "", me: str = "", from_email: str = "", to_emails: str = "", cc_emails: str = "", me_email: str = "") -> dict:
+                 db: str = None, to: str = "", cc: str = "", me: str = "", from_email: str = "", to_emails: str = "", cc_emails: str = "", me_email: str = "",
+                 direction: str = "in") -> dict:
     """Destila um email em nota do vault (conhecimento destilado + ponteiro p/ a fonte).
     Reaproveita o pipeline de ingestão (LLM distila → nota → auto-link → watcher indexa)."""
     # Enfileira para processamento assíncrono (resposta rápida; sem timeout de proxy).
@@ -989,7 +1038,8 @@ def ingest_email(subject: str, sender: str, date: str, body: str,
     payload = {"subject": subject, "sender": sender, "date": date, "body": body,
                "msg_id": msg_id, "web_link": web_link, "vault": vault or db,
                "to": to, "cc": cc, "me": me, "from_email": from_email,
-               "to_emails": to_emails, "cc_emails": cc_emails, "me_email": me_email}
+               "to_emails": to_emails, "cc_emails": cc_emails, "me_email": me_email,
+               "direction": "out" if direction == "out" else "in"}
     state.enqueue("outlook", msg_id, payload)
     if msg_id:
         state.mark_processed("outlook", msg_id, item_date=date, status="pending")
@@ -1131,7 +1181,8 @@ def _user_display_name() -> str:
 def process_email_payload(subject: str = "", sender: str = "", date: str = "", body: str = "",
                           msg_id: str = "", web_link: str = "", vault: Optional[str] = None,
                           db: str = None, to: str = "", cc: str = "", me: str = "", from_email: str = "",
-                          to_emails: str = "", cc_emails: str = "", me_email: str = "") -> dict:
+                          to_emails: str = "", cc_emails: str = "", me_email: str = "",
+                          direction: str = "in") -> dict:
     """Destila de fato um email (chamado pelo worker): nota no vault + to-dos.
     Sem prioridade automática (quem prioriza é o usuário, na tela) e sem rascunho
     automático (o rascunho é pedido no tile Email). O corpo do email não é gravado.
@@ -1140,14 +1191,25 @@ def process_email_payload(subject: str = "", sender: str = "", date: str = "", b
     db = db or vault
     if me and state.kv_get("*", "me_name") != me:
         state.kv_set("*", "me_name", me)        # para assinar os rascunhos
-    # Papel do leitor no email (só para orientar o LLM e o to-do "Responder").
-    role_level = _email_priority(me, to, cc, subject, body,
-                                 me_email=me_email, to_emails=to_emails, cc_emails=cc_emails)
-    role = {"alta": "destinatário direto (Para) ou citado — o email é PARA você",
-            "media": "em cópia (Cc) ou citado", "baixa": "não é destinatário direto"}[role_level]
+    sent = direction == "out"
     who = (me or "").strip() + (f" <{me_email}>" if me_email else "")
+    if sent:
+        # Email que o próprio usuário enviou: o conhecimento é o que ELE disse/decidiu, e as
+        # tarefas são só os compromissos que ele assumiu.
+        role_level = "baixa"
+        header = (f"LEITOR (= \"MIM\" nas regras de to-dos): {who or '(não informado)'} — papel: AUTOR. "
+                  f"Este é um email que EU escrevi e enviei. Registre na nota o que eu informei, "
+                  f"decidi, pedi ou prometi. To-dos: SOMENTE compromissos que EU assumi neste "
+                  f"email (ex.: \"vou enviar X até sexta\"); não crie tarefas para os destinatários.\n")
+    else:
+        # Papel do leitor no email (só para orientar o LLM e o to-do "Responder").
+        role_level = _email_priority(me, to, cc, subject, body,
+                                     me_email=me_email, to_emails=to_emails, cc_emails=cc_emails)
+        role = {"alta": "destinatário direto (Para) ou citado — o email é PARA você",
+                "media": "em cópia (Cc) ou citado", "baixa": "não é destinatário direto"}[role_level]
+        header = f"LEITOR (= \"MIM\" nas regras de to-dos): {who or '(não informado)'} — papel: {role}\n"
     raw = (
-        f"LEITOR (= \"MIM\" nas regras de to-dos): {who or '(não informado)'} — papel: {role}\n"
+        header +
         f"Assunto: {subject}\n"
         f"De: {sender}" + (f" <{from_email}>" if from_email else "") + "\n"
         f"Para: {to}\n"
@@ -1155,8 +1217,8 @@ def process_email_payload(subject: str = "", sender: str = "", date: str = "", b
         f"Data: {date}\n\n"
         f"{body}"
     )
-    res = ingest(raw, source_name=f"email: {subject or '(sem assunto)'}", vault=vault, db=db,
-                 todo_priority="", todo_source="email", todo_link=web_link)
+    res = ingest(raw, source_name=f"{'email enviado' if sent else 'email'}: {subject or '(sem assunto)'}",
+                 vault=vault, db=db, todo_priority="", todo_source="email", todo_link=web_link)
     path = res.get("path")
     if not path:
         raise EmailIngestFailed(res.get("answer") or "destilação falhou")
@@ -1176,16 +1238,24 @@ def process_email_payload(subject: str = "", sender: str = "", date: str = "", b
 
     _inject_frontmatter_keys(v, path, {
         "source":     "outlook",
+        "direction":  "enviado" if sent else "recebido",
         "msg_id":     msg_id,
         "from":       sender,
         "from_email": from_email,
+        "to":         to if sent else "",
         "email_date": date,
         "web_link":   web_link,
     })
-    state.upsert_email(v, msg_id or path, subject=subject, sender=sender, from_email=from_email,
-                       email_date=date, note_path=path, web_link=web_link)
-    state.record_event(v, actor="agent", kind="email", summary=f"Email de {sender}: {subject}"[:200],
-                       source="outlook", ref=msg_id or path)
+    if sent:
+        # Enviados não entram no tile Email (lá são os emails a responder).
+        state.record_event(v, actor="user", kind="email_sent",
+                           summary=f"Email enviado para {to}: {subject}"[:200],
+                           source="outlook", ref=msg_id or path)
+    else:
+        state.upsert_email(v, msg_id or path, subject=subject, sender=sender, from_email=from_email,
+                           email_date=date, note_path=path, web_link=web_link)
+        state.record_event(v, actor="agent", kind="email", summary=f"Email de {sender}: {subject}"[:200],
+                           source="outlook", ref=msg_id or path)
     return {"path": path, "answer": res.get("answer", ""), "sources": res.get("sources", [])}
 
 
