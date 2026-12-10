@@ -1873,6 +1873,14 @@ KNOWLEDGE GRAPH:
 - Wiki links SEMPRE com alias: [[caminho/nota|Nome Visível]]. Preserve o frontmatter YAML ao editar.
 - Frontmatter mínimo: title, date, tags.
 
+FORMATO DAS RESPOSTAS (o chat renderiza Markdown):
+- Pode usar títulos, listas, **negrito**, tabelas Markdown e `código`.
+- Fluxogramas, planos com etapas, organogramas e sequências: use SEMPRE um bloco ```mermaid
+  (ex.: flowchart TD). O chat desenha o diagrama. NUNCA desenhe diagramas com caracteres
+  (┌ ─ │ ▼ +---+ etc.): eles se desalinham.
+- O chat é estreito: prefira flowchart TD (vertical), rótulos curtos entre aspas
+  (A["Status do SUoM<br/>Dono: Daniel"]) e coloque os detalhes em listas abaixo do diagrama.
+
 RESPOSTA FINAL:
 - Ao terminar, escreva um resumo em texto listando cada nota criada/editada/movida/deletada com uma linha de descrição. Não peça para continuar — conclua."""
 

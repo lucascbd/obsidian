@@ -81,6 +81,14 @@ HTML = """<!DOCTYPE html>
   .bubble.md strong{font-weight:600;color:var(--text)}
   .bubble.md code{background:var(--surface2);padding:1px 5px;border-radius:4px;font-family:'JetBrains Mono',monospace;font-size:12px}
   .bubble.md a{color:var(--accent)}
+  .bubble.md pre.md-code{background:var(--bg);border:1px solid var(--border);border-radius:8px;padding:10px 12px;margin:8px 0;overflow-x:auto;white-space:pre;font-family:'JetBrains Mono',monospace;font-size:11.5px;line-height:1.35}
+  .bubble.md pre.md-code code{background:none;padding:0;font-size:inherit;border-radius:0}
+  .bubble.md .md-diagram{border:1px solid var(--border);border-radius:8px;padding:10px;margin:8px 0;overflow-x:auto;text-align:center;cursor:zoom-in;background:var(--bg)}
+  .bubble.md .md-diagram svg{max-width:100%;height:auto}
+  .bubble.md pre.mermaid{margin:0;white-space:pre;text-align:left;font-family:'JetBrains Mono',monospace;font-size:11px;color:var(--muted)}
+  .diagram-overlay{position:fixed;inset:0;background:rgba(0,0,0,.78);z-index:1000;display:flex;align-items:center;justify-content:center;padding:24px;cursor:zoom-out}
+  .diagram-box{background:var(--bg);border:1px solid var(--border);border-radius:12px;padding:24px;max-width:95vw;max-height:92vh;overflow:auto}
+  .diagram-box svg{max-width:none!important;min-width:min(900px,85vw);height:auto}
   .bubble.md .md-table{overflow-x:auto;margin:8px 0;border:1px solid var(--border);border-radius:8px}
   .bubble.md table{border-collapse:collapse;font-size:12px;width:100%}
   .bubble.md th,.bubble.md td{border-bottom:1px solid var(--border);padding:6px 9px;vertical-align:top}
@@ -199,6 +207,7 @@ HTML = """<!DOCTYPE html>
   .btn-sub{background:var(--surface2);border:1px solid var(--border);color:var(--text);padding:8px 12px;border-radius:8px;cursor:pointer;font-size:12px}
   .btn-sub:hover{background:var(--border)}
 </style>
+<script src="/static/vendor/mermaid-11.4.1.min.js" defer></script>
 </head>
 <body>
 <header>
@@ -376,6 +385,16 @@ HTML = """<!DOCTYPE html>
     function flushAll(){ flushList();flushPara();flushQuote(); }
     for(var i=0;i<lines.length;i++){
       var line=lines[i];
+      // bloco de código ```lang … ``` (```mermaid vira fluxograma desenhado)
+      var fm=line.match(/^\\s*```\\s*([\\w-]*)\\s*$/);
+      if(fm){
+        flushAll(); var lang=(fm[1]||'').toLowerCase(), code=[], j=i+1;
+        while(j<lines.length && !/^\\s*```\\s*$/.test(lines[j])){code.push(lines[j]);j++;}
+        var src=code.join('\\n');
+        if(lang==='mermaid'){html.push('<div class="md-diagram" title="Clique para ampliar"><pre class="mermaid">'+escHtml(src)+'</pre></div>');}
+        else{html.push('<pre class="md-code"><code>'+escHtml(src)+'</code></pre>');}
+        i=j; continue;
+      }
       // tabela: linha com "|" seguida da linha separadora
       if(line.indexOf('|')>=0 && i+1<lines.length && MD_SEP.test(lines[i+1])){
         flushAll(); var rows=[], j=i+2;
@@ -395,11 +414,43 @@ HTML = """<!DOCTYPE html>
     flushAll();
     return html.join('');
   }
+  // ── Diagramas Mermaid (biblioteca servida pelo próprio agente) ──
+  var _mmReady=false;
+  function mmInit(){
+    if(_mmReady)return true;if(!window.mermaid)return false;
+    mermaid.initialize({startOnLoad:false,securityLevel:'strict',theme:'dark',
+      flowchart:{curve:'basis',htmlLabels:true},themeVariables:{fontFamily:'Inter, sans-serif',fontSize:'13px'}});
+    _mmReady=true;return true;
+  }
+  async function renderDiagrams(el){
+    var nodes=el.querySelectorAll('pre.mermaid:not([data-processed])');if(!nodes.length)return;
+    if(!mmInit())return;                       // biblioteca não carregou: fica o código
+    var ok=[];
+    for(var k=0;k<nodes.length;k++){
+      var n=nodes[k], src=n.textContent;
+      // "1. Texto" no início de um rótulo vira "lista Markdown" no Mermaid 11: troca o
+      // espaço depois do número por um espaço não separável (fica igual na tela).
+      var fixed=src.replace(/([\\[({]\\s*"?)(\\d+)([.)])\\s/g,'$1$2$3\\u00a0');
+      var valid=false;
+      try{valid=await mermaid.parse(fixed,{suppressErrors:true});}catch(e){valid=false;}
+      var w=n.closest('.md-diagram');
+      if(!valid){if(w){w.outerHTML='<pre class="md-code"><code>'+escHtml(src)+'</code></pre>';}continue;}
+      n.textContent=fixed;ok.push(n);
+    }
+    if(ok.length){try{await mermaid.run({nodes:ok,suppressErrors:true});}catch(e){}}
+  }
+  document.addEventListener('click',function(e){
+    var d=e.target.closest&&e.target.closest('.md-diagram');if(!d||!d.querySelector('svg'))return;
+    var o=document.createElement('div');o.className='diagram-overlay';o.title='Clique para fechar';
+    o.innerHTML='<div class="diagram-box">'+d.innerHTML+'</div>';
+    o.addEventListener('click',function(){o.remove();});document.body.appendChild(o);
+  });
   function appendMsg(role,content,sources){
+
     var chat=document.getElementById('chat');var emp=document.getElementById('chat-empty');if(emp)emp.remove();
     var div=document.createElement('div');div.className='msg '+role;
     var b=document.createElement('div');b.className='bubble';
-    if(role==='agent'){ b.classList.add('md'); b.innerHTML=renderMarkdown(content); }
+    if(role==='agent'){ b.classList.add('md'); b.innerHTML=renderMarkdown(content); renderDiagrams(b); }
     else { b.textContent=content; }
     div.appendChild(b);
     if(sources&&sources.length){var s=document.createElement('div');s.className='sources';sources.forEach(function(x){var t=document.createElement('span');t.className='src-tag';t.textContent=x.split('/').pop();t.title=x;s.appendChild(t);});div.appendChild(s);}
