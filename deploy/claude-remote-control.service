@@ -1,0 +1,17 @@
+[Unit]
+Description=Claude Code Remote Control em /opt/obsidian (abre sessões do Claude neste LXC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/root
+WorkingDirectory=/opt/obsidian
+# --spawn=same-dir: sessões novas abertas pelo app rodam nesta pasta (sem perguntar).
+ExecStart=/usr/bin/env claude remote-control --spawn=same-dir
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
