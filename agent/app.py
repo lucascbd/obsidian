@@ -1411,17 +1411,59 @@ def health():
 
 
 # ── Scheduler de reindexação do ChromaDB ─────────────────────────────────────
+SCHED_CATCHUP_HOURS = 6   # execução perdida (agente fora do ar no horário) roda se voltar em até 6 h
+
+
+def _due_slot(times: list, now):
+    """Horário agendado mais recente que já passou (hoje ou ontem), como datetime."""
+    import datetime
+    best = None
+    for t in times:
+        try:
+            h, m = map(int, t.split(":"))
+        except Exception:
+            continue
+        for add in (0, -1):
+            cand = datetime.datetime.combine(now.date() + datetime.timedelta(days=add), datetime.time(h, m))
+            if cand <= now and (best is None or cand > best):
+                best = cand
+    return best
+
+
+def _should_fire(slot, now, last_key: str, started) -> bool:
+    """Dispara o horário `slot`? No horário (até 2 min de atraso) sempre, se ainda não
+    disparou. Atrasado, só se o agente estava fora do ar naquele horário (subiu depois
+    dele) e voltou em até SCHED_CATCHUP_HOURS — assim, cadastrar agora um horário que
+    já passou hoje não dispara uma execução de surpresa."""
+    if slot is None or slot.strftime("%Y-%m-%d %H:%M") == last_key:
+        return False
+    late = (now - slot).total_seconds()
+    if late <= 120:
+        return True
+    return slot < started and late <= SCHED_CATCHUP_HOURS * 3600
+
+
 def _indices_scheduler():
-    """Atualiza os índices do Obsidian (00-meta/indices) nos horários HH:MM configurados.
-    NÃO rebuilda o ChromaDB — o watcher mantém o índice em dia continuamente."""
+    """Roda a manutenção do Obsidian nos horários HH:MM configurados.
+    O último disparo é guardado com DATA + hora no banco: antes era só "HH:MM" em
+    memória, então cada horário disparava uma única vez por vida do processo (no dia
+    seguinte "03:00" == "03:00" e pulava). Se o agente estava fora do ar no horário,
+    roda a execução perdida ao voltar, desde que em até SCHED_CATCHUP_HOURS."""
     import time as _t
-    last_fired = None
+    import datetime
+    from core import state
+    started = datetime.datetime.now()
     while True:
         try:
-            now = _t.strftime("%H:%M")
-            if now != last_fired and now in set(app_settings.get_settings().get("reindex_times", [])):
-                last_fired = now
-                log.info(f"[indices-scheduler] manutenção do Obsidian disparada às {now}")
+            times = app_settings.get_settings().get("reindex_times", []) or []
+            now = datetime.datetime.now()
+            slot = _due_slot(times, now)
+            if _should_fire(slot, now, state.kv_get("*", "sched_last_slot") or "", started):
+                key = slot.strftime("%Y-%m-%d %H:%M")
+                late = (now - slot).total_seconds()
+                state.kv_set("*", "sched_last_slot", key)   # marca antes: não repete se cair no meio
+                extra = f" (atrasada {int(late // 60)} min)" if late > 120 else ""
+                log.info(f"[indices-scheduler] manutenção do Obsidian disparada — horário {key}{extra}")
                 try:
                     obsidian_maintenance(trigger="agendada")
                 except Exception as e:
